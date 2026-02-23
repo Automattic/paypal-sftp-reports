@@ -1,0 +1,119 @@
+name: Download PayPal Revenue Share Reports
+
+on:
+  # Run on the 16th of every month at 17:00 UTC (09:00 PST / 10:00 PDT).
+  # PayPal publishes RSR files on the 15th by noon PST, so this gives one
+  # full day of buffer before we attempt the download.
+  schedule:
+    - cron: '0 17 16 * *'
+
+  # Allow manual runs from the Actions tab for backfills or debugging.
+  workflow_dispatch:
+    inputs:
+      year:
+        description: 'Report year  (leave blank for current month)'
+        required: false
+        type: string
+      month:
+        description: 'Report month 1-12  (leave blank for current month)'
+        required: false
+        type: string
+      download_all:
+        description: 'Download all available RSR files'
+        required: false
+        type: boolean
+        default: false
+      sandbox:
+        description: 'Use PayPal sandbox (reports.sandbox.paypal.com)'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  download:
+    name: Download RSR report
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      # Required for OIDC-based AWS authentication (keyless, recommended).
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # ---------------------------------------------------------------------------
+      # AWS credentials (OIDC — no long-lived access keys needed).
+      # Only runs when AWS_ROLE_ARN secret is configured.
+      # To set up:
+      #   1. Create an IAM role with s3:PutObject on your bucket.
+      #   2. Add a trust policy for GitHub OIDC (token.actions.githubusercontent.com).
+      #   3. Store the role ARN as repo secret AWS_ROLE_ARN.
+      # ---------------------------------------------------------------------------
+      - name: Configure AWS credentials
+        if: ${{ env.AWS_ROLE_ARN != '' }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+        env:
+          AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+
+      # ---------------------------------------------------------------------------
+      # Build the argument list for downloader.py
+      # ---------------------------------------------------------------------------
+      - name: Build downloader arguments
+        id: args
+        run: |
+          ARGS=""
+          if [ "${{ inputs.download_all }}" = "true" ]; then
+            ARGS="--all"
+          elif [ -n "${{ inputs.year }}" ] && [ -n "${{ inputs.month }}" ]; then
+            ARGS="--year ${{ inputs.year }} --month ${{ inputs.month }}"
+          fi
+          echo "value=$ARGS" >> "$GITHUB_OUTPUT"
+
+      # ---------------------------------------------------------------------------
+      # Run the downloader
+      # ---------------------------------------------------------------------------
+      - name: Download RSR reports
+        env:
+          PAYPAL_SFTP_USER:             ${{ secrets.PAYPAL_SFTP_USER }}
+          PAYPAL_SFTP_PASSWORD:         ${{ secrets.PAYPAL_SFTP_PASSWORD }}
+          PAYPAL_SFTP_KEY_PATH:         ${{ secrets.PAYPAL_SFTP_KEY_PATH }}
+          PAYPAL_SFTP_KNOWN_FINGERPRINT: ${{ secrets.PAYPAL_SFTP_KNOWN_FINGERPRINT }}
+          PAYPAL_SANDBOX:               ${{ inputs.sandbox || 'false' }}
+          S3_BUCKET:                    ${{ secrets.S3_BUCKET }}
+          S3_PREFIX:                    ${{ vars.S3_PREFIX || 'paypal-rsr' }}
+          AWS_REGION:                   ${{ vars.AWS_REGION || 'us-east-1' }}
+          ALERT_SMTP_HOST:              ${{ secrets.ALERT_SMTP_HOST }}
+          ALERT_SMTP_PORT:              ${{ secrets.ALERT_SMTP_PORT || '587' }}
+          ALERT_SMTP_USER:              ${{ secrets.ALERT_SMTP_USER }}
+          ALERT_SMTP_PASSWORD:          ${{ secrets.ALERT_SMTP_PASSWORD }}
+          ALERT_FROM:                   ${{ secrets.ALERT_FROM }}
+          ALERT_TO:                     expenses@automattic.com
+          OUTPUT_DIR:                   reports
+        run: python downloader.py ${{ steps.args.outputs.value }}
+
+      # ---------------------------------------------------------------------------
+      # Upload downloaded files as a workflow artifact (backup, 90-day retention).
+      # This runs even if the downloader exits non-zero so we can inspect logs.
+      # ---------------------------------------------------------------------------
+      - name: Upload reports as workflow artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: paypal-rsr-${{ github.run_id }}
+          path: reports/
+          retention-days: 90
+          if-no-files-found: warn
