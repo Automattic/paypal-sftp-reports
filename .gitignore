@@ -1,0 +1,14 @@
+# Environment / secrets
+.env
+
+# Downloaded reports and logs
+reports/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
